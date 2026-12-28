@@ -1,0 +1,370 @@
+#!/usr/bin/env python3
+"""
+Mode-resolved phonon angular momentum (PAM) texture from ShengBTE inputs.
+
+    l_{q,s} = hbar * Im( sum_atoms  e* x e )      (same as hbar e^dagger M e)
+
+ShengBTE computes phonon eigenvectors but does not write them, so this script
+rebuilds ShengBTE's own dynamical matrix from CONTROL + the 2nd-order force
+constants and diagonalises it on a hexagonal grid in the kz = const plane.
+
+Each directory must hold:  CONTROL  and  FORCE_CONSTANTS_2ND or espresso.ifc2
+If BTE.omega and BTE.qpoints are there too, frequencies are checked against them.
+
+    python pam_texture.py AlN_dir GaN_dir --labels AlN GaN --branch 6
+
+Needs numpy and matplotlib only.
+"""
+import argparse
+import itertools
+import os
+import re
+
+import numpy as np
+
+# natural-abundance masses (amu); used when CONTROL has autoisotopes=.true.
+MASS = dict(H=1.00794, Li=6.941, Be=9.01218, B=10.811, C=12.0107, N=14.0067,
+            O=15.9994, F=18.9984, Na=22.9898, Mg=24.305, Al=26.98154,
+            Si=28.0855, P=30.97376, S=32.065, Cl=35.453, K=39.0983, Ca=40.078,
+            Sc=44.95591, Ti=47.867, V=50.9415, Cr=51.9961, Mn=54.93805,
+            Fe=55.845, Co=58.9332, Ni=58.6934, Cu=63.546, Zn=65.38, Ga=69.723,
+            Ge=72.64, As=74.9216, Se=78.96, Y=88.90585, Zr=91.224, Mo=95.96,
+            Cd=112.411, In=114.818, Sn=118.71, Sb=121.76, Te=127.6,
+            W=183.84, Pb=207.2, Bi=208.9804)
+
+EV_A2_AMU = 98.22695 ** 2     # eV/(A^2 amu)  -> (rad/ps)^2
+NAC_PREF = 1745.91429109      # ShengBTE: (rad/ps)^2 amu nm^3
+BOHR = 0.052917721092         # nm
+RY_TO_RADPS = 20670.687       # ShengBTE: Ry -> rad/ps
+AMU_RY = 1.8218779 * 6.022e-4  # ShengBTE: amu -> Rydberg mass units
+SHIFTS = np.array(list(itertools.product(range(-2, 3), repeat=3)))
+
+
+# ------------------------------------------------------------------ input ---
+def read_control(path):
+    """Small Fortran-namelist reader, enough for ShengBTE CONTROL files."""
+    text = "\n".join(line.split("!")[0] for line in open(path))
+    out = {}
+    pat = re.compile(r"([A-Za-z_]\w*)\s*(\([^)]*\))?\s*=")
+    for block in re.findall(r"&\w+(.*?)(?:&end|^\s*/|\s/\s*$)", text,
+                            re.S | re.M | re.I):
+        hits = list(pat.finditer(block))
+        for h, nxt in zip(hits, hits[1:] + [None]):
+            raw = block[h.end(): nxt.start() if nxt else len(block)]
+            vals = []
+            for tok in re.findall(r"\"[^\"]*\"|'[^']*'|[^\s,]+", raw):
+                rep = re.fullmatch(r"(\d+)\*(.+)", tok)
+                vals += [rep[2]] * int(rep[1]) if rep else [tok]
+            out.setdefault(h[1].lower(), []).append((h[2], vals))
+
+    def num(x):
+        return float(x.lower().replace("d", "e"))
+
+    def arr(name, shape, default):
+        a = np.array(np.broadcast_to(default, shape), float)
+        for idx, vals in out.get(name, []):
+            sl = [slice(None)] * len(shape)
+            if idx:
+                for d, s in enumerate(idx.strip("()").split(",")):
+                    s = s.strip()
+                    if ":" in s and s != ":":
+                        lo, hi = s.split(":")
+                        sl[d] = slice(int(lo or 1) - 1, int(hi or shape[d]))
+                    elif s != ":":
+                        sl[d] = slice(int(s) - 1, int(s))
+            v = np.array([num(x) for x in vals])
+            sub = a[tuple(sl)]
+            flat = sub.flatten(order="F")       # Fortran (column-major) fill
+            flat[:len(v)] = v
+            a[tuple(sl)] = flat.reshape(sub.shape, order="F")
+        return a
+
+    def flag(name, default):
+        return out[name][0][1][0].lower().strip(".")[0] == "t" \
+            if name in out else default
+
+    nat = int(arr("natoms", (1,), 0)[0])
+    nel = int(arr("nelements", (1,), 0)[0])
+    c = dict(nat=nat,
+             lat=arr("lattvec", (3, 3), 0) * arr("lfactor", (1,), 1)[0],  # nm
+             types=arr("types", (nat,), 0).astype(int) - 1,
+             pos=arr("positions", (3, nat), 0),
+             eps=arr("epsilon", (3, 3), np.eye(3)),
+             born=arr("born", (3, 3, nat), 0),
+             scell=arr("scell", (3,), 0).astype(int),
+             nac=flag("nonanalytic", True), qe=flag("espresso", False))
+    if flag("tdep", False):
+        raise SystemExit("TDEP force constants are not supported here.")
+    elements = [""] * nel
+    for idx, vals in out["elements"]:
+        start = int(idx.strip("()")) - 1 if idx else 0
+        for i, v in enumerate(vals):
+            elements[start + i] = v.strip("\"' ")
+    if flag("autoisotopes", True):
+        missing = [e for e in elements if e not in MASS]
+        if missing:
+            raise SystemExit(f"Add the mass of {missing} to MASS in the script.")
+        m = np.array([MASS[e] for e in elements])
+    else:
+        m = arr("masses", (nel,), 0)
+    c.update(elements=elements, mass=m[c["types"]])
+    c["rec"] = 2 * np.pi * np.linalg.inv(c["lat"]).T     # columns, rad/nm
+    c["vol"] = abs(np.linalg.det(c["lat"]))
+    c["cart"] = c["lat"] @ c["pos"]
+    return c
+
+
+def read_fc_phonopy(path, c):
+    """fc[a, R, b, i, j]: atom a in cell 0, atom b in cell R.  eV/A^2"""
+    nat, (n1, n2, n3) = c["nat"], c["scell"]
+    ncell = n1 * n2 * n3
+    with open(path) as f:
+        head = [int(x) for x in f.readline().split()]
+        if head[-1] != nat * ncell:
+            raise SystemExit(f"{path}: {head[-1]} atoms, CONTROL implies "
+                             f"{nat * ncell}. Check scell.")
+        data = np.array(f.read().split(), float).reshape(-1, 11)
+    fc = np.zeros((nat, n1, n2, n3, nat, 3, 3))
+    first = data[:, 0].astype(int) - 1
+    second = data[:, 1].astype(int) - 1
+    keep = first % ncell == 0
+    a, s = first[keep] // ncell, second[keep]
+    fc[a, s % n1, s // n1 % n2, s // (n1 * n2) % n3, s // ncell] = \
+        data[keep, 2:].reshape(-1, 3, 3)
+    return fc
+
+
+def read_fc_qe(path, c):
+    """fc[a, R, b, i, j]: atom a in cell R, atom b in cell 0.  Ry/bohr^2"""
+    nat, n = c["nat"], c["scell"]
+    with open(path) as f:
+        h = f.readline().split()
+        ntyp, ibrav = int(h[0]), int(h[2])
+        for _ in range((3 if ibrav == 0 else 0) + ntyp + nat):
+            f.readline()
+        if f.readline().split()[0].strip(".").upper().startswith("T"):
+            for _ in range(3 + 4 * nat):
+                f.readline()
+        grid = [int(x) for x in f.readline().split()[:3]]
+        if grid != list(n):
+            raise SystemExit(f"{path}: grid {grid} differs from scell {list(n)}")
+        fc = np.zeros((nat, *n, nat, 3, 3))
+        for _ in range(9 * nat * nat):
+            i, j, a, b = (int(x) - 1 for x in f.readline().split()[:4])
+            for _ in range(int(np.prod(n))):
+                t = f.readline().split()
+                fc[a, int(t[0]) - 1, int(t[1]) - 1, int(t[2]) - 1, b, i, j] = \
+                    float(t[3].lower().replace("d", "e"))
+    for a in range(nat):                                # simple sum rule
+        fc[a, 0, 0, 0, a] -= fc[a].sum(axis=(0, 1, 2, 3))
+    return fc
+
+
+# ------------------------------------------------------- dynamical matrix ---
+class Harmonic:
+    def __init__(self, d):
+        c = self.c = read_control(os.path.join(d, "CONTROL"))
+        n, nat = c["scell"], c["nat"]
+        self.ncell = int(np.prod(n))
+        if c["qe"]:
+            fc = read_fc_qe(os.path.join(d, "espresso.ifc2"), c)
+            self.unit = RY_TO_RADPS ** 2 * AMU_RY
+        else:
+            raw = read_fc_phonopy(os.path.join(d, "FORCE_CONSTANTS_2ND"), c)
+            # D(a,b) uses Phi(b in cell 0, a in cell R): swap to [a, R, b]
+            fc = raw.transpose(4, 1, 2, 3, 0, 6, 5)
+            self.unit = EV_A2_AMU
+        # minimum-image lattice vectors for every (a, b, R), shared equally
+        # between equivalent images, as ShengBTE does
+        A, B, W, T, F = [], [], [], [], []
+        cells = np.array(list(np.ndindex(*n)))
+        for a in range(nat):
+            for b in range(nat):
+                for cell in cells:
+                    im = (cell + SHIFTS * n) @ c["lat"].T
+                    dist = np.linalg.norm(
+                        im + c["cart"][:, a] - c["cart"][:, b], axis=1)
+                    for k in (ks := np.flatnonzero(dist < dist.min() + 1e-5)):
+                        A.append(a); B.append(b); W.append(1 / len(ks))
+                        T.append(im[k]); F.append(fc[(a, *cell, b)])
+        self.A, self.B = np.array(A), np.array(B)
+        self.W, self.T, self.F = np.array(W), np.array(T), np.array(F)
+
+    def _images(self, q):
+        """Equivalent first-BZ images of q (several on the zone boundary)."""
+        im = q + SHIFTS @ self.c["rec"].T
+        nrm = np.linalg.norm(im, axis=1)
+        if np.linalg.norm(q) < nrm.min() + 1e-7:        # q itself goes first
+            im, nrm = np.vstack([q, im]), np.r_[np.linalg.norm(q), nrm]
+        good = im[nrm < nrm.min() + 1e-6]
+        return good[np.sort(np.unique(good.round(5), axis=0,
+                                      return_index=True)[1])]
+
+    def _nac_gonze(self, q):
+        """Ewald-type polar term used for the QE format (units Ry/bohr^2)."""
+        c = self.c
+        k, rec, r = q * BOHR, c["rec"].T * BOHR, c["cart"].T / BOHR
+        eps, gmax = c["eps"].T, 14.0
+        alpha = (2 * np.pi * BOHR / np.linalg.norm(c["lat"][:, 0])) ** 2
+        ng = (np.sqrt(gmax * 4 * alpha) / np.linalg.norm(rec, axis=1)
+              ).astype(int) + 1
+        G = np.array(list(itertools.product(
+            *[range(-m, m + 1) for m in ng]))) @ rec
+        D = np.zeros((c["nat"], c["nat"], 3, 3), complex)
+        for g, sign in ((G, -1), (G + k, 1)):
+            geg = np.einsum("ni,ij,nj->n", g, eps, g)
+            ok = (geg > 1e-14) & (geg / alpha / 4 < gmax)
+            g, geg = g[ok], geg[ok]
+            w = np.exp(-geg / alpha / 4) / geg
+            # zeff(a, k, j) = born(j, k, a), as in ShengBTE
+            z = np.einsum("nk,jka->naj", g, c["born"])
+            ph = np.exp(1j * g @ r.T)
+            t = np.einsum("n,nai,nbj,na,nb->abij", w, z, z, ph, ph.conj(),
+                          optimize=True)
+            if sign > 0:
+                D += t
+            else:
+                for a in range(c["nat"]):
+                    D[a, a] -= t[a].sum(axis=0)
+        return D * 8 * np.pi / (c["vol"] / BOHR ** 3)
+
+    def solve(self, q, average_images=True):
+        """q: Cartesian, rad/nm.  Returns omega (rad/ps), e[atom, xyz, mode]"""
+        c, nat = self.c, self.c["nat"]
+        ph = self.W * np.exp(-1j * self.T @ q)
+        D = np.zeros((nat, nat, 3, 3), complex)
+        np.add.at(D, (self.A, self.B), ph[:, None, None] * self.F)
+        D *= self.unit
+        if c["nac"] and c["qe"]:
+            D += self._nac_gonze(q) * self.unit
+        elif c["nac"]:
+            star = np.zeros((nat, nat), complex)
+            np.add.at(star, (self.A, self.B), ph)
+            ims = self._images(q)
+            if np.linalg.norm(ims[0]) > 1e-9:    # no correction exactly at G
+                for s in (ims if average_images else ims[:1]):
+                    z = np.einsum("k,kia->ai", s, c["born"])
+                    D += (NAC_PREF / (s @ c["eps"] @ s) / c["vol"] / self.ncell
+                          / (len(ims) if average_images else 1)
+                          * star[:, :, None, None]
+                          * np.einsum("ai,bj->abij", z, z))
+        D /= np.sqrt(np.outer(c["mass"], c["mass"]))[:, :, None, None]
+        D = D.transpose(0, 2, 1, 3).reshape(3 * nat, 3 * nat)
+        w2, e = np.linalg.eigh((D + D.conj().T) / 2)
+        return np.sign(w2) * np.sqrt(abs(w2)), e.reshape(nat, 3, -1)
+
+
+def pam(w, e, tol):
+    """PAM of every mode in units of hbar, shape (mode, 3)."""
+    l = np.cross(e.conj(), e, axis=1).imag.sum(axis=0).T
+    # inside a degenerate set the single-mode PAM depends on the arbitrary
+    # choice of eigenvectors; the average over the set does not
+    start = 0
+    for s in range(1, len(w) + 1):
+        if s == len(w) or w[s] - w[s - 1] > tol:
+            l[start:s] = l[start:s].mean(axis=0)
+            start = s
+    return l
+
+
+def check(h, d):
+    fo, fq = (os.path.join(d, f) for f in ("BTE.omega", "BTE.qpoints"))
+    if not (os.path.exists(fo) and os.path.exists(fq)):
+        print("  no BTE.omega/BTE.qpoints: frequency check skipped")
+        return
+    ref = np.loadtxt(fo, ndmin=2)
+    q = np.loadtxt(fq, ndmin=2)[:, -3:]
+    mine = np.array([h.solve(h.c["rec"] @ x, average_images=False)[0]
+                     for x in q])
+    err = abs(mine - ref).max() / (2 * np.pi)
+    print(f"  largest deviation from BTE.omega: {err:.2e} THz "
+          f"({len(q)} q points)", "" if err < 0.05 else
+          " <-- TOO LARGE: are CONTROL and the force constants from this run?")
+
+
+def hex_grid(rec, n):
+    """Triangular grid filling the hexagonal BZ, corners = K, n steps G->K."""
+    b1, b2 = rec[:, 0], rec[:, 1]
+    cosg = b1 @ b2 / np.linalg.norm(b1) / np.linalg.norm(b2)
+    if abs(abs(cosg) - 0.5) > 1e-2 or max(abs(b1[2]), abs(b2[2])) > 1e-6:
+        raise SystemExit("Expected a hexagonal cell with c along z.")
+    if cosg < 0:
+        b2 = b1 + b2
+    k1, k2 = (b1 + b2) / 3, (2 * b2 - b1) / 3            # adjacent K corners
+    pts = [(i * k1 + j * k2) / n for i in range(-n, n + 1)
+           for j in range(-n, n + 1) if abs(i + j) <= n]
+    return np.array(pts), k1
+
+
+# ------------------------------------------------------------------- main ---
+def main():
+    p = argparse.ArgumentParser(description=__doc__,
+                                formatter_class=argparse.RawTextHelpFormatter)
+    p.add_argument("dirs", nargs="+", help="ShengBTE run directories")
+    p.add_argument("--labels", nargs="+")
+    p.add_argument("--branch", type=int, default=6, help="1 = lowest")
+    p.add_argument("--n", type=int, default=6, help="steps from Gamma to K")
+    p.add_argument("--kz", type=float, default=0.0, help="in units of c*")
+    p.add_argument("--tol", type=float, default=1e-3,
+                   help="degeneracy tolerance, THz")
+    p.add_argument("--arrow", type=float, default=1.0, help="arrow length factor")
+    p.add_argument("--flip", action="store_true",
+                   help="plot the opposite c-axis polarity (inverted crystal,\n"
+                        "which reverses every arrow)")
+    p.add_argument("--out", default="pam_texture.png")
+    a = p.parse_args()
+    labels = a.labels or [os.path.basename(os.path.abspath(d)) for d in a.dirs]
+
+    results = []
+    for d, name in zip(a.dirs, labels):
+        print(name)
+        h = Harmonic(d)
+        check(h, d)
+        q, k1 = hex_grid(h.c["rec"], a.n)
+        kz = a.kz * h.c["rec"][:, 2]
+        L = np.empty((len(q), 3))
+        freq = np.empty(len(q))
+        for i, x in enumerate(q):
+            w, e = h.solve(x + kz)
+            L[i] = pam(w, e, a.tol * 2 * np.pi)[a.branch - 1]
+            freq[i] = w[a.branch - 1] / (2 * np.pi)
+        if a.flip:
+            L = -L
+        # turn the axes about z so that Gamma-K is horizontal, as in the paper
+        t = np.arctan2(k1[1], k1[0])
+        t -= np.round(t / (np.pi / 3)) * np.pi / 3
+        R = np.array([[np.cos(t), np.sin(t)], [-np.sin(t), np.cos(t)]])
+        if abs(t) > 1e-6:
+            print(f"  axes rotated by {np.degrees(t):.1f} deg to put G-K on kx")
+        qp, Lp = q[:, :2] @ R.T, L[:, :2] @ R.T
+        tang = (qp[:, 0] * Lp[:, 1] - qp[:, 1] * Lp[:, 0]).sum()
+        print(f"  max |l_xy| = {np.linalg.norm(Lp, axis=1).max():.3f} hbar, "
+              f"max |l_z| = {abs(L[:, 2]).max():.1e} hbar, net sense: "
+              + ("counter-clockwise" if tang > 0 else "clockwise"))
+        out = f"{os.path.splitext(a.out)[0]}_{name}.dat"
+        np.savetxt(out, np.c_[qp, freq, Lp, L[:, 2]], fmt="%14.6e",
+                   header="kx ky (rad/nm)  freq (THz)  lx ly lz (hbar)")
+        results.append((name, qp, Lp, np.linalg.norm(k1)))
+
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    fig, axs = plt.subplots(1, len(results), squeeze=False,
+                            figsize=(3.6 * len(results), 3.3))
+    for ax, (name, qp, Lp, K) in zip(axs[0], results):
+        x, v = qp / K, Lp / np.linalg.norm(Lp, axis=1).max()
+        v = v * a.arrow / a.n * 0.9               # longest arrow ~ grid step
+        ax.quiver(x[:, 0], x[:, 1], v[:, 0], v[:, 1], color="k", pivot="mid",
+                  angles="xy", scale_units="xy", scale=1, width=0.007,
+                  headwidth=4, headlength=4.5, headaxislength=4, minlength=0.6)
+        ax.set(xlim=(-1.1, 1.1), ylim=(-0.96, 0.96), aspect="equal",
+               xticks=[], yticks=[], title=name)
+        ax.set_xlabel("$k_x$", fontsize=12)
+        ax.set_ylabel("$k_y$", fontsize=12)
+    fig.tight_layout()
+    fig.savefig(a.out, dpi=300)
+    print("wrote", a.out)
+
+
+if __name__ == "__main__":
+    main()
