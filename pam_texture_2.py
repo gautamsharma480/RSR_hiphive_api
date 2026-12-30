@@ -332,6 +332,20 @@ def main():
     p.add_argument("--flip", action="store_true",
                    help="plot the opposite c-axis polarity (inverted crystal,\n"
                         "which reverses every arrow)")
+    g = p.add_argument_group("figure size (posters)")
+    g.add_argument("--scale", type=float, default=1.0,
+                   help="multiply the figure size, e.g. 3")
+    g.add_argument("--font", type=float, default=1.0,
+                   help="multiply all text sizes, e.g. 2")
+    g.add_argument("--arrow-width", type=float, default=1.0,
+                   help="multiply arrow thickness, e.g. 1.5")
+    g.add_argument("--dpi", type=int, default=300,
+                   help="pixels per inch for .png/.tif/.jpg (ignored by .pdf/.svg)")
+    g.add_argument("--margin", type=float, default=0.02,
+                   help="empty space around each hexagon, in units of |GK|\n"
+                        "(default 0.02; 0 = touching the frame)")
+    g.add_argument("--cols", type=int,
+                   help="panels per row with --branch all (default 4)")
     p.add_argument("--out", default="pam_texture.png")
     a = p.parse_args()
     Harmonic.ewald = a.ewald
@@ -427,6 +441,7 @@ def texture_all(a, name):
 
     import matplotlib
     matplotlib.use("Agg")
+    style(a)
     import matplotlib.pyplot as plt
     from matplotlib.collections import PolyCollection
     from matplotlib.colors import LinearSegmentedColormap as LSC
@@ -442,9 +457,9 @@ def texture_all(a, name):
            "lz": "l_z"}[a.color]
     ang = np.radians(30 + 60 * np.arange(6))
     cell = np.c_[np.cos(ang), np.sin(ang)] / a.n / np.sqrt(3)
-    nr = int(np.ceil(nb / 4))
-    fig, axs = plt.subplots(nr, 4, figsize=(11, 2.7 * nr), squeeze=False,
-                            layout="constrained")
+    cols = a.cols or 4
+    nr = int(np.ceil(nb / cols))
+    fig, axs = grid_figure(plt, nr, cols, a)
     for ax in axs.flat:
         ax.axis("off")
     for s, ax in zip(range(nb), axs.flat):
@@ -458,18 +473,18 @@ def texture_all(a, name):
         sc = a.vmax if a.vmax else max(big, 1e-6)
         v = lxy / sc * a.arrow / a.n * 0.9
         ax.quiver(x[:, 0], x[:, 1], v[:, 0], v[:, 1], color="k", pivot="mid",
-                  angles="xy", scale_units="xy", scale=1, width=0.006,
+                  angles="xy", scale_units="xy", scale=1, width=0.006 * a.arrow_width,
                   headwidth=4, headlength=4.5, headaxislength=4, minlength=0.6)
-        ax.set(xlim=(-1.15, 1.15), ylim=(-1.0, 1.0), aspect="equal")
-        ax.set_title(f"branch {s + 1}   (longest arrow {big:.2f} $\\hbar$)"
-                     if not a.vmax else f"branch {s + 1}", fontsize=9)
-    cb = fig.colorbar(pc, ax=axs, shrink=0.75)
+        xl, yl = zone_box(a)
+        ax.set(xlim=(-xl, xl), ylim=(-yl, yl), aspect="equal")
+        #ax.set_title(f"branch {s + 1}   (longest arrow {big:.2f} $\\hbar$)"
+        #             if not a.vmax else f"branch {s + 1}", fontsize=9 * a.font)
+    cb = fig.colorbar(pc, ax=axs, shrink=0.6, aspect=30, pad=0.01)
     cb.set_label(f"${sym}$  ($\\hbar$)")
     zt = "" if a.zoom == 1 else f", inner {a.zoom:g} of zone"
-    fig.suptitle(f"{name}: PAM texture of every branch, "
-                 f"$k_z$ = {a.kz:g} c*{zt}")
-    fig.savefig(stem + ".png", dpi=200)
-    print("wrote", stem + ".png and", stem + "_all.dat")
+    #fig.suptitle(f"{name}: PAM texture of every branch, "
+     #            f"$k_z$ = {a.kz:g} c*{zt}")
+    save(fig, a, stem + "_all.dat")
 
 
 def compare_all(a, labels):
@@ -517,6 +532,7 @@ def compare_all(a, labels):
 
     import matplotlib
     matplotlib.use("Agg")
+    style(a)
     import matplotlib.pyplot as plt
     from matplotlib.collections import PolyCollection
     from matplotlib.colors import LinearSegmentedColormap, LogNorm
@@ -526,9 +542,9 @@ def compare_all(a, labels):
     cell = np.c_[np.cos(ang), np.sin(ang)] / a.n / np.sqrt(3)
     top = a.vmax or max(size.max(), 1e-6)
     norm = LogNorm(top * 1e-4, top)
-    nr = int(np.ceil(size.shape[1] / 4))
-    fig, axs = plt.subplots(nr, 4, figsize=(10, 2.45 * nr), squeeze=False,
-                            layout="constrained")
+    cols = a.cols or 4
+    nr = int(np.ceil(size.shape[1] / cols))
+    fig, axs = grid_figure(plt, nr, cols, a)
     for ax in axs.flat:
         ax.axis("off")
     for s, ax in zip(range(size.shape[1]), axs.flat):
@@ -536,18 +552,61 @@ def compare_all(a, labels):
                             array=np.maximum(size[:, s], top * 1e-4),
                             edgecolors="face", linewidths=0.3)
         ax.add_collection(pc)
-        ax.set(xlim=(-1.15, 1.15), ylim=(-1.0, 1.0), aspect="equal")
-        ax.set_title(f"branch {s + 1}", fontsize=10)
-    cb = fig.colorbar(pc, ax=axs, shrink=0.8, extend="min")
+        xl, yl = zone_box(a)
+        ax.set(xlim=(-xl, xl), ylim=(-yl, yl), aspect="equal")
+        ax.set_title(f"branch {s + 1}", fontsize=10 * a.font)
+    cb = fig.colorbar(pc, ax=axs, shrink=0.6, aspect=30, pad=0.01,
+                      extend="min")
     cb.set_label(r"$|\Delta\mathbf{l}_{xy}|$  ($\hbar$), log scale")
     fig.suptitle(f"{labels[1]} \u2212 {labels[0]}{where}")
-    fig.savefig(stem + ".png", dpi=200)
-    print("wrote", stem + ".png and", stem + "_all.dat")
+    save(fig, a, stem + "_all.dat")
+
+
+def zone_box(a):
+    """Plot limits that just enclose the hexagonal zone (corners at x=+-1)."""
+    xl = 1 + 0.5 / a.n + a.margin
+    yl = np.sqrt(3) / 2 + 1 / (np.sqrt(3) * a.n) + a.margin
+    return xl, yl
+
+
+def grid_figure(plt, nr, cols, a, title_lines=1):
+    """Figure whose panels are sized to the hexagon, with small gaps."""
+    xl, yl = zone_box(a)
+    w = 2.6 * a.scale                                   # panel width, inches
+    title = 0.22 * a.font * title_lines                 # panel title, inches
+    fig, axs = plt.subplots(nr, cols, squeeze=False, layout="constrained",
+                            figsize=(w * cols + 0.9 * a.font,
+                                     (w * yl / xl + title) * nr + 0.35 * a.font))
+    fig.get_layout_engine().set(w_pad=0.02, h_pad=0.02, wspace=0.01,
+                                hspace=0.01)
+    return fig, axs
+
+
+def save(fig, a, extra=None):
+    """Write the figure; the format comes from the --out extension."""
+    ext = os.path.splitext(a.out)[1].lower()
+    if ext not in (".png", ".pdf", ".svg", ".eps", ".tif", ".tiff", ".jpg"):
+        raise SystemExit(f"--out: unknown format '{ext}' (use .png .pdf .svg ...)")
+    fig.savefig(a.out, dpi=a.dpi, bbox_inches="tight")
+    w, h = fig.get_size_inches()
+    size = f"{w:.1f} x {h:.1f} in"
+    if ext in (".png", ".tif", ".tiff", ".jpg"):
+        size += f", {int(w * a.dpi)} x {int(h * a.dpi)} pixels"
+    print("wrote", a.out, f"({size})" + (f" and {extra}" if extra else ""))
+
+
+def style(a):
+    """Scale every font and line together for posters."""
+    import matplotlib
+    matplotlib.rcParams.update({"font.size": 10 * a.font,
+                                "axes.linewidth": 0.8 * a.font,
+                                "svg.fonttype": "none", "pdf.fonttype": 42})
 
 
 def draw(panels, a):
     import matplotlib
     matplotlib.use("Agg")
+    style(a)
     import matplotlib.pyplot as plt
     from matplotlib.collections import PolyCollection
     from matplotlib.colors import LinearSegmentedColormap as LSC
@@ -568,8 +627,9 @@ def draw(panels, a):
     cell = np.c_[np.cos(ang), np.sin(ang)] / a.n / np.sqrt(3)
 
     fig, axs = plt.subplots(1, len(panels), squeeze=False,
-                            figsize=(4.3 * len(panels), 3.4),
-                            layout="constrained")
+                            figsize=(4.0 * len(panels) * a.scale,
+                                     3.4 * a.scale), layout="constrained")
+    fig.get_layout_engine().set(w_pad=0.03, h_pad=0.03, wspace=0.02)
     for ax, (name, x, l, isdiff) in zip(axs[0], panels):
         # ordinary panels share one colour scale and one arrow scale
         group = [p[2] for p in panels if p[3] == isdiff]
@@ -587,19 +647,19 @@ def draw(panels, a):
         ax.add_collection(pc)
         v = l[:, :2] / max(arrow, 1e-6) * a.arrow / a.n * 0.9
         ax.quiver(x[:, 0], x[:, 1], v[:, 0], v[:, 1], color="k", pivot="mid",
-                  angles="xy", scale_units="xy", scale=1, width=0.007,
+                  angles="xy", scale_units="xy", scale=1, width=0.007 * a.arrow_width,
                   headwidth=4, headlength=4.5, headaxislength=4, minlength=0.6)
-        ax.set(xlim=(-1.15, 1.15), ylim=(-1.0, 1.0), aspect="equal",
+        xl, yl = zone_box(a)
+        ax.set(xlim=(-xl, xl), ylim=(-yl, yl), aspect="equal",
                xticks=[], yticks=[], title=name if a.zoom == 1 else
                f"{name} (inner {a.zoom:g} of zone)")
-        ax.set_xlabel("$k_x$", fontsize=12)
-        ax.set_ylabel("$k_y$", fontsize=12)
-        cb = fig.colorbar(pc, ax=ax, shrink=0.9, extend=(
+        ax.set_xlabel("$k_x$", fontsize=12 * a.font)
+        ax.set_ylabel("$k_y$", fontsize=12 * a.font)
+        cb = fig.colorbar(pc, ax=ax, shrink=0.85, pad=0.02, extend=(
             "neither" if not over else "max" if a.color == "mag" else "both"))
-        cb.set_label(f"${dsym if isdiff else sym}$  ($\\hbar$)", fontsize=11)
+        cb.set_label(f"${dsym if isdiff else sym}$  ($\\hbar$)", fontsize=11 * a.font)
         cb.formatter.set_powerlimits((-2, 3))
-    fig.savefig(a.out, dpi=300)
-    print("wrote", a.out)
+    save(fig, a)
 
 
 if __name__ == "__main__":
